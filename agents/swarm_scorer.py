@@ -7,13 +7,13 @@
 # ─────────────────────────────────────────────────────────────────
 
 import os
+import json
 import time
-import asyncio
-import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+import requests
 from dotenv import load_dotenv
 from db.client import get_supabase
 from utils.logger import Logger
@@ -21,18 +21,36 @@ from utils.logger import Logger
 load_dotenv()
 
 MIROSHARK_URL      = os.getenv("MIROSHARK_URL", "http://localhost:5001")
-APPROVAL_THRESHOLD = int(os.getenv("SWARM_APPROVAL_THRESHOLD", 4))
-MAX_CONCURRENCY    = int(os.getenv("SWARM_MAX_CONCURRENCY", 3))   # parallel clips
+APPROVAL_THRESHOLD = int(os.getenv("SWARM_APPROVAL_THRESHOLD", 60))
+MAX_CONCURRENCY    = int(os.getenv("SWARM_MAX_CONCURRENCY", 3))
+OUTPUTS_PATH       = Path(os.getenv("OUTPUTS_PATH", "./workspace/agent_outputs"))
 ARCHETYPES_PATH    = Path("./config/archetypes.json")
-OUTPUTS_PATH       = Path("./workspace/agent_outputs")
 
 log      = Logger("SWARM_SCORER")
 supabase = get_supabase()
 
 
+def _load_archetypes() -> dict:
+    """Load persona archetypes from config if available."""
+    try:
+        if ARCHETYPES_PATH.exists():
+            with open(ARCHETYPES_PATH) as f:
+                data = json.load(f)
+            log.debug(f"Loaded {len(data.get('archetypes', []))} archetypes from config")
+            return data
+    except Exception as e:
+        log.warn(f"Could not load archetypes: {e}")
+    return {}
+
+
+ARCHETYPES = _load_archetypes()
+
+
 # ─────────────────────────────────────────────────────────────────
-# RETRY HELPER
-# Exponential backoff on transient HTTP errors (429, 5xx).
+# MIROSHARK CLIENT
+# Wraps the MiroShark REST API at :5001
+# Verify actual endpoint paths by checking your live MiroShark
+# network tab before first run.
 # ─────────────────────────────────────────────────────────────────
 
 def _make_session() -> requests.Session:
@@ -51,13 +69,6 @@ def _make_session() -> requests.Session:
     session.mount("https://", adapter)
     return session
 
-
-# ─────────────────────────────────────────────────────────────────
-# MIROSHARK CLIENT
-# Wraps the MiroShark REST API at :5001
-# Verify actual endpoint paths by checking your live MiroShark
-# network tab before first run.
-# ─────────────────────────────────────────────────────────────────
 
 class MiroSharkClient:
 
@@ -81,7 +92,7 @@ class MiroSharkClient:
         """
         payload = {
             "content": self._build_document_content(clip),
-            "title": f"clip_{clip['clip_id']}_{clip['streamer_name']}",
+            "title":   f"clip_{clip['clip_id']}_{clip['streamer_name']}",
             "metadata": {
                 "source":        clip.get("source", "twitch"),
                 "streamer":      clip["streamer_name"],
@@ -97,44 +108,67 @@ class MiroSharkClient:
                 r = self.session.post(f"{self.base}{endpoint}", json=payload, timeout=30)
                 if r.status_code in [200, 201]:
                     data   = r.json()
-                    doc_id = data.get("id") or data.get("document_id") or data.get("data", {}).get("id")
+                    doc_id = (
+                        data.get("id") or
+                        data.get("document_id") or
+                        data.get("data", {}).get("id")
+                    )
                     log.info(f"Document uploaded: {doc_id}")
                     return doc_id
             except Exception:
                 continue
 
-        raise RuntimeError(f"Failed to upload document to MiroShark for clip {clip['clip_id']}")
+        raise RuntimeError(
+            f"Failed to upload document to MiroShark for clip {clip['clip_id']}"
+        )
 
     def create_simulation(self, doc_id: str, clip: dict) -> str:
         """
         Create a simulation run with streaming fan personas.
+        Includes archetype context from config/archetypes.json if available.
         Returns simulation_id.
         """
+        archetype_summary = ""
+        if ARCHETYPES.get("archetypes"):
+            archetype_summary = " ".join(
+                f"{a['name']} ({int(a['weight']*100)}%): {a['description']}"
+                for a in ARCHETYPES["archetypes"]
+            )
+
         payload = {
             "document_id": doc_id,
-            "agent_count":  50,
+            "agent_count": 50,
             "simulation_config": {
                 "persona_context": (
                     "TikTok and Twitch streaming audience. "
                     "These are people who follow streamers on social media, "
                     "watch clips on TikTok, and engage with gaming/streaming content. "
                     "They range from hardcore fans to casual viewers who only "
-                    "know a streamer from viral clips."
+                    "know a streamer from viral clips. "
+                    + archetype_summary
                 ),
-                "platform":       "social_media",
-                "topic_type":     "viral_clip_analysis",
-                "streamer_name":  clip["streamer_name"],
+                "platform":      "social_media",
+                "topic_type":    "viral_clip_analysis",
+                "streamer_name": clip["streamer_name"],
             },
         }
 
         log.info(f"Creating simulation for doc {doc_id}")
 
-        for endpoint in ["/api/simulations/create", "/api/simulation/create", "/api/simulate"]:
+        for endpoint in [
+            "/api/simulations/create",
+            "/api/simulation/create",
+            "/api/simulate",
+        ]:
             try:
                 r = self.session.post(f"{self.base}{endpoint}", json=payload, timeout=30)
                 if r.status_code in [200, 201]:
                     data   = r.json()
-                    sim_id = data.get("id") or data.get("simulation_id") or data.get("data", {}).get("id")
+                    sim_id = (
+                        data.get("id") or
+                        data.get("simulation_id") or
+                        data.get("data", {}).get("id")
+                    )
                     log.info(f"Simulation created: {sim_id}")
                     return sim_id
             except Exception:
@@ -161,8 +195,8 @@ class MiroSharkClient:
     def poll_until_complete(self, sim_id: str, timeout_seconds: int = 300) -> bool:
         """
         Poll simulation status until complete or timeout.
-        Uses exponential backoff on the poll interval to reduce load:
-        10s → 15s → 20s → capped at 30s.
+        Uses gradual backoff: 10s → 15s → 20s → capped at 30s.
+        MiroShark simulation of 50 agents typically takes 2-5 min.
         """
         start         = time.time()
         poll_interval = 10
@@ -197,7 +231,7 @@ class MiroSharkClient:
                     continue
 
             time.sleep(poll_interval)
-            poll_interval = min(poll_interval + 5, max_interval)  # back off gradually
+            poll_interval = min(poll_interval + 5, max_interval)
 
         log.error(f"Simulation {sim_id} timed out after {timeout_seconds}s")
         return False
@@ -226,7 +260,7 @@ class MiroSharkClient:
     def _build_document_content(self, clip: dict) -> str:
         """
         Format clip data as a document for MiroShark to analyze.
-        The richer this is, the better the simulation personas will react.
+        The richer this content, the better the simulation personas react.
         """
         parts = [
             f"STREAMER: {clip['streamer_name']}",
@@ -261,7 +295,7 @@ class ReportParser:
     def parse(self, report: dict, clip: dict) -> dict:
         """
         Parse MiroShark report into structured scoring result.
-        MiroShark report structure varies — we handle multiple formats.
+        Handles multiple report format variations from MiroShark.
         """
         try:
             sentiment  = self._extract_sentiment(report)
@@ -270,20 +304,21 @@ class ReportParser:
             caption    = self._extract_best_caption(report, clip)
 
             score    = self._calculate_score(sentiment, engagement)
-            approved = score >= 60  # 60+ out of 100 to post
+            approved = score >= APPROVAL_THRESHOLD  # uses env var, not hardcoded
 
             result = {
-                "approved":          approved,
-                "score":             score,
-                "winning_caption":   caption,
-                "sentiment":         sentiment,
+                "approved":           approved,
+                "score":              score,
+                "winning_caption":    caption,
+                "sentiment":          sentiment,
                 "engagement_signals": engagement,
-                "top_reactions":     reactions[:5],
-                "raw_report_id":     report.get("id") or report.get("simulation_id"),
+                "top_reactions":      reactions[:5],
+                "raw_report_id":      report.get("id") or report.get("simulation_id"),
             }
 
             log.info(
-                f"Clip {clip['clip_id']} scored {score}/100 — "
+                f"Clip {clip['clip_id']} scored {score}/100 "
+                f"(threshold: {APPROVAL_THRESHOLD}) — "
                 f"{'APPROVED' if approved else 'REJECTED'}"
             )
             return result
@@ -298,7 +333,7 @@ class ReportParser:
             }
 
     def _extract_sentiment(self, report: dict) -> dict:
-        """Pull sentiment scores from report — handles nested structures."""
+        """Pull sentiment scores — handles multiple nested structures."""
         candidates = [
             report.get("sentiment"),
             report.get("analysis", {}).get("sentiment"),
@@ -333,8 +368,10 @@ class ReportParser:
 
     def _extract_reactions(self, report: dict) -> list:
         """Pull individual agent reactions/posts from simulation."""
-        for key in ["posts", "agent_posts", "reactions", "simulation_posts",
-                    "data.posts", "report.posts"]:
+        for key in [
+            "posts", "agent_posts", "reactions",
+            "simulation_posts", "data.posts", "report.posts",
+        ]:
             obj = report
             for k in key.split("."):
                 obj = obj.get(k, {}) if isinstance(obj, dict) else {}
@@ -348,18 +385,19 @@ class ReportParser:
 
     def _extract_best_caption(self, report: dict, clip: dict) -> str:
         """
-        Find the most-engaged post from the simulation to use as caption.
+        Find the most-engaged post to use as caption (10-120 chars).
         Falls back to clip's original suggested caption.
         """
         reactions = self._extract_reactions(report)
-
         if reactions:
-            short_reactions = [r for r in reactions if 10 < len(r) < 120]
-            if short_reactions:
-                return short_reactions[0]
+            short = [r for r in reactions if 10 < len(r) < 120]
+            if short:
+                return short[0]
 
-        for key in ["suggested_caption", "top_caption", "best_post",
-                    "analysis.recommended_caption"]:
+        for key in [
+            "suggested_caption", "top_caption",
+            "best_post", "analysis.recommended_caption",
+        ]:
             obj = report
             for k in key.split("."):
                 obj = obj.get(k) if isinstance(obj, dict) else None
@@ -372,16 +410,25 @@ class ReportParser:
 
     def _calculate_score(self, sentiment: dict, engagement: dict) -> int:
         """
-        Weighted score combining sentiment and engagement signals.
-        0-100 scale. 60+ = approved for posting.
+        Weighted score from sentiment + engagement signals.
+        0-100 scale. Approval threshold set via SWARM_APPROVAL_THRESHOLD.
+
+        Weights (from config/archetypes.json if present, else defaults):
+          viral_potential   35%
+          positive_sentiment 30%
+          share_intent      20%
+          discussion_volume 10%
+          negativity_penalty 5%
         """
+        weights = ARCHETYPES.get("scoring_weights", {})
+
         pos     = float(sentiment.get("positive", 0))
         neg     = float(sentiment.get("negative", 0))
         viral   = float(engagement.get("viral_potential", 0))
         share   = float(engagement.get("share_intent", 0))
         discuss = float(engagement.get("discussion_volume", 0))
 
-        # Normalize if values are 0-1 scale
+        # Normalize 0-1 → 0-100
         if pos <= 1.0:
             pos     *= 100
             neg     *= 100
@@ -390,11 +437,11 @@ class ReportParser:
             discuss *= 100
 
         score = (
-            (pos     * 0.30) +
-            (viral   * 0.35) +
-            (share   * 0.20) +
-            (discuss * 0.10) +
-            max(0, (50 - neg) * 0.05)
+            (pos     * weights.get("positive_sentiment", 0.30)) +
+            (viral   * weights.get("viral_potential",    0.35)) +
+            (share   * weights.get("share_intent",       0.20)) +
+            (discuss * weights.get("discussion_volume",  0.10)) +
+            max(0, (50 - neg) * weights.get("negativity_penalty", 0.05))
         )
 
         return min(100, max(0, int(score)))
@@ -403,9 +450,7 @@ class ReportParser:
 # ─────────────────────────────────────────────────────────────────
 # SWARM SCORER — MAIN CLASS
 # Orchestrates the full MiroShark flow per candidate clip.
-# Clips are scored in parallel (up to MAX_CONCURRENCY at a time)
-# using a ThreadPoolExecutor — MiroShark's polling is blocking I/O,
-# so threads are the right primitive here.
+# Clips are scored in parallel up to MAX_CONCURRENCY at a time.
 # ─────────────────────────────────────────────────────────────────
 
 class SwarmScorerAgent:
@@ -416,28 +461,26 @@ class SwarmScorerAgent:
 
     def run(self, candidates: dict) -> dict:
         """
-        Main entry point. Called by orchestrator.
-        Input:  candidates.json from ingestion agent
-        Output: swarm_scores.json with approved/rejected + captions
-
-        Clips are scored in parallel up to MAX_CONCURRENCY (default 3).
+        Main entry point. Called by Orchestrator.
+        Input:  candidates dict {"clips": [...]} from IngestionAgent
+        Output: scores dict with approved/rejected + captions
         """
         clips = candidates.get("clips", [])
         log.info(
             f"Starting swarm scoring for {len(clips)} candidates "
-            f"(concurrency: {MAX_CONCURRENCY})"
+            f"(concurrency: {MAX_CONCURRENCY}, threshold: {APPROVAL_THRESHOLD})"
         )
 
         if not self.miroshark.health_check():
             log.error(
                 f"MiroShark not reachable at {MIROSHARK_URL}. "
-                "Is it running? (npm run dev in MiroShark dir)"
+                "Is it running? (cd MiroShark && npm run dev)"
             )
             return self._empty_result(clips)
 
-        t_start  = time.time()
-        results  = self._score_parallel(clips)
-        elapsed  = round(time.time() - t_start, 1)
+        t_start = time.time()
+        results = self._score_parallel(clips)
+        elapsed = round(time.time() - t_start, 1)
 
         approved_count = sum(1 for r in results if r.get("approved"))
         log.info(
@@ -460,7 +503,7 @@ class SwarmScorerAgent:
     def _score_parallel(self, clips: list) -> list:
         """
         Score clips concurrently using a thread pool.
-        Results are returned in original clip order.
+        Results returned in original clip order.
         """
         results = [None] * len(clips)
 
@@ -470,15 +513,15 @@ class SwarmScorerAgent:
                 for i, clip in enumerate(clips)
             }
             for future in as_completed(future_to_idx):
-                idx         = future_to_idx[future]
+                idx = future_to_idx[future]
                 try:
                     results[idx] = future.result()
                 except Exception as e:
                     log.error(f"Unexpected error for clip index {idx}: {e}")
                     results[idx] = {
                         **clips[idx],
-                        "approved": False,
-                        "score":    0,
+                        "approved":        False,
+                        "score":           0,
                         "winning_caption": clips[idx].get("suggested_caption", ""),
                     }
 
@@ -487,10 +530,10 @@ class SwarmScorerAgent:
     def _score_single_clip(self, clip: dict) -> dict:
         """
         Full MiroShark pipeline for one clip:
-        upload → simulate → poll → report → parse → score
+        upload → create simulation → start → poll → report → parse → score
         """
-        clip_id  = clip.get("clip_id", "unknown")
-        t_start  = time.time()
+        clip_id = clip.get("clip_id", "unknown")
+        t_start = time.time()
         log.info(f"Scoring clip: {clip_id} ({clip.get('streamer_name')})")
 
         base_result = {
@@ -501,8 +544,8 @@ class SwarmScorerAgent:
         }
 
         try:
-            doc_id  = self.miroshark.upload_document(clip)
-            sim_id  = self.miroshark.create_simulation(doc_id, clip)
+            doc_id = self.miroshark.upload_document(clip)
+            sim_id = self.miroshark.create_simulation(doc_id, clip)
 
             if not self.miroshark.start_simulation(sim_id):
                 log.error(f"Could not start simulation for {clip_id}")
@@ -520,9 +563,9 @@ class SwarmScorerAgent:
             return {
                 **clip,
                 **scoring,
-                "miroshark_sim_id": sim_id,
-                "miroshark_doc_id": doc_id,
-                "scoring_elapsed_s": elapsed,
+                "miroshark_sim_id":   sim_id,
+                "miroshark_doc_id":   doc_id,
+                "scoring_elapsed_s":  elapsed,
             }
 
         except Exception as e:
@@ -530,15 +573,23 @@ class SwarmScorerAgent:
             return base_result
 
     def _save_scores_to_db(self, results: list):
-        """Persist swarm scores to Supabase."""
+        """Persist swarm scores to Supabase via upsert (safe if record exists or not)."""
         for result in results:
             try:
-                supabase.table("clip_candidates").update({
-                    "status":           "approved" if result.get("approved") else "rejected",
-                    "swarm_score":      result.get("score", 0),
-                    "winning_caption":  result.get("winning_caption", ""),
-                    "miroshark_sim_id": result.get("miroshark_sim_id"),
-                }).eq("clip_id", result["clip_id"]).execute()
+                supabase.table("clip_candidates").upsert({
+                    "clip_id":           result["clip_id"],
+                    "streamer_name":     result.get("streamer_name", ""),
+                    "status":            "approved" if result.get("approved") else "rejected",
+                    "swarm_score":       result.get("score", 0),
+                    "winning_caption":   result.get("winning_caption", ""),
+                    "miroshark_sim_id":  result.get("miroshark_sim_id"),
+                    "miroshark_doc_id":  result.get("miroshark_doc_id"),
+                    "scoring_elapsed_s": result.get("scoring_elapsed_s"),
+                    "sentiment":         json.dumps(result.get("sentiment", {})),
+                    "engagement_signals": json.dumps(result.get("engagement_signals", {})),
+                    "top_reactions":     json.dumps(result.get("top_reactions", [])),
+                    "scored_at":         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }, on_conflict="clip_id").execute()
             except Exception as e:
                 log.error(f"DB save failed for {result.get('clip_id')}: {e}")
 
@@ -564,13 +615,13 @@ class SwarmScorerAgent:
         """Called by orchestrator for status board."""
         log.info(
             f"SwarmScorer ready — MiroShark: {MIROSHARK_URL} | "
-            f"concurrency: {MAX_CONCURRENCY}"
+            f"concurrency: {MAX_CONCURRENCY} | "
+            f"threshold: {APPROVAL_THRESHOLD}"
         )
 
 
 # ─────────────────────────────────────────────────────────────────
 # STARTUP VERIFICATION
-# Run this directly to confirm MiroShark is wired correctly
 # python -m agents.swarm_scorer
 # ─────────────────────────────────────────────────────────────────
 
@@ -579,15 +630,15 @@ if __name__ == "__main__":
     client = MiroSharkClient(MIROSHARK_URL)
 
     if client.health_check():
-        log.info(f"✓ MiroShark reachable at {MIROSHARK_URL}")
+        log.info(f"MiroShark reachable at {MIROSHARK_URL}")
 
         test_clip = {
-            "clip_id":          "test_001",
-            "streamer_name":    "teststreamer",
-            "title":            "Streamer has insane reaction moment",
-            "duration":         30,
-            "twitch_views":     5000,
-            "source":           "twitch",
+            "clip_id":           "test_001",
+            "streamer_name":     "teststreamer",
+            "title":             "Streamer has insane reaction moment",
+            "duration":          30,
+            "twitch_views":      5000,
+            "source":            "twitch",
             "transcript": (
                 "Chat is going absolutely crazy right now. "
                 "He just said he's quitting and then immediately "
@@ -607,7 +658,7 @@ if __name__ == "__main__":
         )
     else:
         log.error(
-            f"✗ MiroShark not reachable at {MIROSHARK_URL}\n"
+            f"MiroShark not reachable at {MIROSHARK_URL}\n"
             "  Make sure MiroShark is running:\n"
             "  cd MiroShark && npm run dev"
         )

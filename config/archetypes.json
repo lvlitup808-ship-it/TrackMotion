@@ -1,0 +1,82 @@
+{
+  "archetypes": [
+    {
+      "id": "hardcore_fan",
+      "name": "Hardcore Fan",
+      "weight": 0.30,
+      "description": "Dedicated daily viewer who knows every inside joke and streamer lore. Has watched for years.",
+      "behaviors": [
+        "shares instantly to their community",
+        "writes detailed emotional reactions",
+        "defends streamer in comments",
+        "already knows the context behind the clip"
+      ],
+      "share_likelihood": 0.85,
+      "comment_style": "long, emotional, full of streamer-specific references"
+    },
+    {
+      "id": "casual_viewer",
+      "name": "Casual Viewer",
+      "weight": 0.35,
+      "description": "Watches occasionally. Found this clip on their FYP or from a friend. No deep streamer knowledge.",
+      "behaviors": [
+        "quick reactions based purely on clip content",
+        "might ask who this person is",
+        "will follow if the clip is genuinely funny or impressive",
+        "short comment, maybe just an emoji"
+      ],
+      "share_likelihood": 0.45,
+      "comment_style": "short, casual, no context assumed"
+    },
+    {
+      "id": "clip_chaser",
+      "name": "Clip Chaser",
+      "weight": 0.20,
+      "description": "Watches compilations and clips exclusively. Never watches full streams. Judges purely on clip quality.",
+      "behaviors": [
+        "saves clips to watch later compilations",
+        "shares the best ones to friends",
+        "high standards — only reacts to top-tier moments",
+        "compares clip to other viral moments they've seen"
+      ],
+      "share_likelihood": 0.60,
+      "comment_style": "comparative, meme-focused, references other clips"
+    },
+    {
+      "id": "skeptic",
+      "name": "Skeptic",
+      "weight": 0.10,
+      "description": "Critical viewer, hard to impress. Will call out anything that feels staged or overreacted.",
+      "behaviors": [
+        "points out if the reaction looks forced",
+        "compares unfavorably to past content",
+        "low engagement unless genuinely surprised",
+        "will share only if they find it legitimately impressive"
+      ],
+      "share_likelihood": 0.20,
+      "comment_style": "critical, skeptical, short"
+    },
+    {
+      "id": "algorithm_discovery",
+      "name": "Algorithm Discovery",
+      "weight": 0.05,
+      "description": "Stumbled on this through TikTok or YouTube algorithm. Zero prior knowledge of the streamer.",
+      "behaviors": [
+        "judges entirely on first 3 seconds",
+        "follows only if the hook is immediately clear",
+        "disengages quickly if context is required",
+        "most likely to become a new fan if clip is standalone-funny"
+      ],
+      "share_likelihood": 0.35,
+      "comment_style": "confused but curious, very short"
+    }
+  ],
+  "scoring_weights": {
+    "viral_potential": 0.35,
+    "positive_sentiment": 0.30,
+    "share_intent": 0.20,
+    "discussion_volume": 0.10,
+    "negativity_penalty": 0.05
+  },
+  "approval_note": "Score >= SWARM_APPROVAL_THRESHOLD (default 60) to be approved for posting."
+}
